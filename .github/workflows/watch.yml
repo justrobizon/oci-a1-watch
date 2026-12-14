@@ -17,7 +17,7 @@ jobs:
   check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 7
     outputs:
       done: ${{ steps.check.outputs.done }}
     steps:
@@ -75,14 +75,31 @@ jobs:
                   if e.code==500 and raw and path.endswith('/instances') and b'out of host capacity' in e.read().lower():
                       return None
                   stop(path.split('?')[0]+' HTTP '+str(e.code))
+          def wait_running():
+              import time
+              for _ in range(40):
+                  rows=api('instances',{'compartmentId':cfg['c']})
+                  for vm in rows:
+                      if vm['displayName']!='a1-12gb': continue
+                      if vm['shape']!=shape or vm['shapeConfig']['memoryInGBs']!=12 or vm['shapeConfig']['ocpus']!=2:
+                          stop('Unexpected configuration')
+                      if vm['lifecycleState']=='RUNNING':
+                          print('RUNNING confirmed')
+                          if live: done()
+                          sys.exit(0)
+                      if vm['lifecycleState'] not in ('PROVISIONING','STARTING','MOVING'):
+                          stop('Startup requires review')
+                  if not live: sys.exit(0)
+                  time.sleep(5)
+              print('Awaiting startup; next scheduled run will resume')
+              sys.exit(0)
           def guard():
               p={'compartmentId':cfg['c']}
               rows=api('instances',p)
               for item in rows:
                   if item['displayName']=='a1-12gb' and item['lifecycleState'] in ('RUNNING','PROVISIONING','STARTING'):
                       print('Target already exists')
-                      if live: done()
-                      sys.exit(0)
+                      wait_running()
               if rows or api('volumes',p) or any(api('bootVolumes',dict(p,availabilityDomain=a)) for a in ads):
                   stop('Existing compute or storage: launch blocked')
           try:
@@ -107,7 +124,7 @@ jobs:
                           metadata=dict(ssh_authorized_keys=cfg['ssh'])))
                       if result and result.get('id'):
                           print('Launch accepted')
-                          done()
+                          wait_running()
               print('Live check complete' if live else 'Dry run complete')
           except Exception as e:
               stop('Check failed: '+type(e).__name__)
@@ -117,7 +134,19 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: write
+      pull-requests: write
     steps:
+      - name: Send verified readiness event once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          path="repos/$GITHUB_REPOSITORY/issues/1/comments"
+          marker=OCI_A1_RUNNING_CONFIRMED
+          seen=$(gh api --paginate "$path" --jq '.[] | select(.user.login=="github-actions[bot]" and .body=="OCI_A1_RUNNING_CONFIRMED") | .id')
+          if [ -z "$seen" ]; then
+            gh api -X POST "$path" -f body="$marker" --silent
+          fi
       - name: Disable further checks
         env:
           GH_TOKEN: ${{ github.token }}
