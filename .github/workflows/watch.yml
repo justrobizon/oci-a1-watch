@@ -20,7 +20,7 @@ jobs:
   check:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 65
     outputs:
       done: ${{ steps.check.outputs.done }}
     steps:
@@ -28,7 +28,7 @@ jobs:
         id: check
         env:
           CONFIG: ${{ secrets.OCI_CONFIG_GZ }}
-          LIVE: ${{ (github.event_name == 'schedule' && vars.A1_ENABLED == 'yes') || inputs.launch }}
+          LIVE: ${{ ((github.event_name == 'schedule' || (github.event_name == 'push' && github.event.head_commit.message == 'Start bounded A1 provisioning window')) && vars.A1_ENABLED == 'yes') || inputs.launch }}
         shell: python
         run: |
           import os, json, gzip, hashlib, subprocess, sys, uuid
@@ -112,23 +112,29 @@ jobs:
               if len(set(ads))!=3: stop('Unexpected domain count')
               shape='VM.Standard.A1.Flex'
               size={'ocpus':2,'memoryInGBs':12}
-              guard()
-              print('Storage and instance checks passed')
-              for i,ad in enumerate(ads,1):
-                  base={'compartmentId':cfg['c'],'availabilityDomain':ad}
-                  report=api('computeCapacityReports',body=dict(base,shapeAvailabilities=[dict(instanceShape=shape,instanceShapeConfig=size)]))
-                  status=report['shapeAvailabilities'][0]['availabilityStatus']
-                  print('Zone',i,status if status in ('AVAILABLE','OUT_OF_HOST_CAPACITY') else 'unknown')
-                  if live and status=='AVAILABLE':
-                      guard()
-                      result=api('instances',body=dict(base,displayName='a1-12gb',shape=shape,shapeConfig=size,
-                          sourceDetails=dict(sourceType='image',imageId=cfg['img'],bootVolumeSizeInGBs=200),
-                          createVnicDetails=dict(subnetId=cfg['subnet'],assignPublicIp=True),
-                          metadata=dict(ssh_authorized_keys=cfg['ssh'])))
-                      if result and result.get('id'):
-                          print('Launch accepted')
-                          wait_running()
-              print('Live check complete' if live else 'Dry run complete')
+              import time
+              rounds=12 if live and os.environ['GITHUB_EVENT_NAME']=='push' else 1
+              start=time.monotonic()
+              for n in range(rounds):
+                  time.sleep(max(0,start+n*300-time.monotonic()))
+                  print('Capacity check',n+1,'of',rounds,flush=True)
+                  guard()
+                  print('Storage and instance checks passed')
+                  for i,ad in enumerate(ads,1):
+                      base={'compartmentId':cfg['c'],'availabilityDomain':ad}
+                      report=api('computeCapacityReports',body=dict(base,shapeAvailabilities=[dict(instanceShape=shape,instanceShapeConfig=size)]))
+                      status=report['shapeAvailabilities'][0]['availabilityStatus']
+                      print('Zone',i,status if status in ('AVAILABLE','OUT_OF_HOST_CAPACITY') else 'unknown')
+                      if live and status=='AVAILABLE':
+                          guard()
+                          result=api('instances',body=dict(base,displayName='a1-12gb',shape=shape,shapeConfig=size,
+                              sourceDetails=dict(sourceType='image',imageId=cfg['img'],bootVolumeSizeInGBs=200),
+                              createVnicDetails=dict(subnetId=cfg['subnet'],assignPublicIp=True),
+                              metadata=dict(ssh_authorized_keys=cfg['ssh'])))
+                          if result and result.get('id'):
+                              print('Launch accepted')
+                              wait_running()
+                  print('Live check complete' if live else 'Dry run complete',flush=True)
           except Exception as e:
               stop('Check failed: '+type(e).__name__)
   finish:
