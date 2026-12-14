@@ -1,0 +1,124 @@
+name: A1 capacity
+on:
+  schedule:
+    - cron: '3-58/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      launch:
+        description: Allow one launch if available
+        required: true
+        default: false
+        type: boolean
+permissions: {}
+concurrency:
+  group: single-a1
+  cancel-in-progress: false
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      done: ${{ steps.check.outputs.done }}
+    steps:
+      - name: Query capacity and guard against duplicates
+        id: check
+        env:
+          CONFIG: ${{ secrets.OCI_CONFIG_GZ }}
+          LIVE: ${{ (github.event_name == 'schedule' && vars.A1_ENABLED == 'yes') || inputs.launch }}
+        shell: python
+        run: |
+          import os, json, gzip, hashlib, subprocess, sys, uuid
+          from urllib import request, parse, error
+          from email.utils import formatdate
+          from base64 import b64encode, b64decode
+          def b64(data):
+              return b64encode(data).decode()
+          def stop(reason):
+              print(reason)
+              sys.exit(1)
+          def done():
+              with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+                  print('done=true',file=f)
+              sys.exit(0)
+          def api(path, params=None, body=None):
+              host='iaas.eu-frankfurt-1.oraclecloud.com'
+              path='/20160918/'+path
+              if params:
+                  path+='?'+parse.urlencode(params)
+              method='get' if body is None else 'post'
+              h={'(request-target)':method+' '+path,'host':host,'date':formatdate(usegmt=True)}
+              raw=None
+              if body is not None:
+                  raw=json.dumps(body).encode()
+                  h.update({'content-type':'application/json','content-length':str(len(raw)),
+                            'x-content-sha256':b64(hashlib.sha256(raw).digest())})
+              msg='\n'.join(k+': '+v for k,v in h.items()).encode()
+              import tempfile
+              with tempfile.TemporaryFile() as key:
+                  key.write((cfg['k']+'\n').encode())
+                  key.seek(0)
+                  sig=subprocess.check_output(['openssl','dgst','-sha256','-sign','/proc/self/fd/'+str(key.fileno())],
+                      pass_fds=(key.fileno(),),input=msg,stderr=subprocess.DEVNULL)
+              kid='/'.join(cfg[k] for k in ('c','u','f'))
+              h['authorization']='Signature version="1",keyId="'+kid+'",algorithm="rsa-sha256",headers="'+' '.join(h)+'",signature="'+b64(sig)+'"'
+              del h['(request-target)']
+              if path.endswith('/instances') and raw:
+                  h['opc-retry-token']=str(uuid.uuid5(uuid.NAMESPACE_URL,cfg['c']+'/single-a1/'+body['availabilityDomain']))
+              req=request.Request('https://'+host+path,raw,h)
+              try:
+                  with request.urlopen(req,timeout=18) as r:
+                      if r.headers.get('opc-next-page'):
+                          stop('Multiple resource pages: manual review required')
+                      return json.load(r)
+              except error.HTTPError as e:
+                  if e.code==500 and raw and path.endswith('/instances') and b'out of host capacity' in e.read().lower():
+                      return None
+                  stop(path.split('?')[0]+' HTTP '+str(e.code))
+          def guard():
+              p={'compartmentId':cfg['c']}
+              rows=api('instances',p)
+              for item in rows:
+                  if item['displayName']=='a1-12gb' and item['lifecycleState'] in ('RUNNING','PROVISIONING','STARTING'):
+                      print('Target already exists')
+                      if live: done()
+                      sys.exit(0)
+              if rows or api('volumes',p) or any(api('bootVolumes',dict(p,availabilityDomain=a)) for a in ads):
+                  stop('Existing compute or storage: launch blocked')
+          try:
+              cfg=json.loads(gzip.decompress(b64decode(os.environ.pop('CONFIG'))))
+              ads=cfg['ads']
+              live=os.environ['LIVE']=='true'
+              if len(set(ads))!=3: stop('Unexpected domain count')
+              shape='VM.Standard.A1.Flex'
+              size={'ocpus':2,'memoryInGBs':12}
+              guard()
+              print('Storage and instance checks passed')
+              for i,ad in enumerate(ads,1):
+                  base={'compartmentId':cfg['c'],'availabilityDomain':ad}
+                  report=api('computeCapacityReports',body=dict(base,shapeAvailabilities=[dict(instanceShape=shape,instanceShapeConfig=size)]))
+                  status=report['shapeAvailabilities'][0]['availabilityStatus']
+                  print('Zone',i,status if status in ('AVAILABLE','OUT_OF_HOST_CAPACITY') else 'unknown')
+                  if live and status=='AVAILABLE':
+                      guard()
+                      result=api('instances',body=dict(base,displayName='a1-12gb',shape=shape,shapeConfig=size,
+                          sourceDetails=dict(sourceType='image',imageId=cfg['img'],bootVolumeSizeInGBs=200),
+                          createVnicDetails=dict(subnetId=cfg['subnet'],assignPublicIp=True),
+                          metadata=dict(ssh_authorized_keys=cfg['ssh'])))
+                      if result and result.get('id'):
+                          print('Launch accepted')
+                          done()
+              print('Live check complete' if live else 'Dry run complete')
+          except Exception as e:
+              stop('Check failed: '+type(e).__name__)
+  finish:
+    needs: check
+    if: needs.check.outputs.done == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Disable further checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/watch.yml/disable"
